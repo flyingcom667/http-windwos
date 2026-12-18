@@ -80,61 +80,100 @@ struct ACTCTXW {
 
 #[link(name = "user32")]
 extern "system" {
-    fn RegisterClassW(*const WNDCLASSW) -> u16;
-    fn CreateWindowExW(u32, *const u16, *const u16, u32, i32, i32, i32, i32, HWND, *mut c_void, *mut c_void, *mut c_void) -> HWND;
-    fn DefWindowProcW(HWND, u32, WPARAM, LPARAM) -> LRESULT;
-    fn GetMessageW(*mut MSG, HWND, u32, u32) -> i32;
-    fn TranslateMessage(*const MSG) -> i32;
-    fn DispatchMessageW(*const MSG) -> LRESULT;
-    fn IsDialogMessageW(HWND, *mut MSG) -> i32;
-    fn PostQuitMessage(i32);
-    fn SendMessageW(HWND, u32, WPARAM, LPARAM) -> LRESULT;
-    fn SetWindowTextW(HWND, *const u16) -> i32;
-    fn GetWindowTextW(HWND, *mut u16, i32) -> i32;
-    fn EnableWindow(HWND, i32) -> i32;
-    fn SetTimer(HWND, usize, u32, *mut c_void) -> usize;
-    fn KillTimer(HWND, usize) -> i32;
-    fn MessageBoxW(HWND, *const u16, *const u16, u32) -> i32;
-    fn SetFocus(HWND) -> HWND;
-    fn OpenClipboard(HWND) -> i32;
+    fn RegisterClassW(lpwndclass: *const WNDCLASSW) -> u16;
+    fn CreateWindowExW(
+        dwExStyle: u32,
+        lpClassName: *const u16,
+        lpWindowName: *const u16,
+        dwStyle: u32,
+        x: i32,
+        y: i32,
+        nWidth: i32,
+        nHeight: i32,
+        hWndParent: HWND,
+        hMenu: *mut c_void,
+        hInstance: *mut c_void,
+        lpParam: *mut c_void,
+    ) -> HWND;
+    fn DefWindowProcW(hWnd: HWND, msg: u32, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
+    fn GetMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: u32, wMsgFilterMax: u32) -> i32;
+    fn TranslateMessage(lpMsg: *const MSG) -> i32;
+    fn DispatchMessageW(lpMsg: *const MSG) -> LRESULT;
+    fn IsDialogMessageW(hDlg: HWND, lpMsg: *mut MSG) -> i32;
+    fn PostQuitMessage(nExitCode: i32);
+    fn SendMessageW(hWnd: HWND, msg: u32, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
+    fn SetWindowTextW(hWnd: HWND, lpString: *const u16) -> i32;
+    fn GetWindowTextW(hWnd: HWND, lpString: *mut u16, nMaxCount: i32) -> i32;
+    fn EnableWindow(hWnd: HWND, bEnable: i32) -> i32;
+    fn SetTimer(hWnd: HWND, nIDEvent: usize, uElapse: u32, lpTimerFunc: *mut c_void) -> usize;
+    fn KillTimer(hWnd: HWND, uIDEvent: usize) -> i32;
+    fn MessageBoxW(hWnd: HWND, lpText: *const u16, lpCaption: *const u16, uType: u32) -> i32;
+    fn SetFocus(hWnd: HWND) -> HWND;
+    fn OpenClipboard(hWndNewOwner: HWND) -> i32;
     fn CloseClipboard() -> i32;
     fn EmptyClipboard() -> i32;
-    fn SetClipboardData(u32, *mut c_void) -> *mut c_void;
-    fn LoadCursorW(*mut c_void, *const u16) -> *mut c_void;
-    fn AdjustWindowRect(*mut RECT, u32, i32) -> i32;
-    fn ShowWindow(HWND, i32) -> i32;
-    fn UpdateWindow(HWND) -> i32;
-    fn DestroyWindow(HWND) -> i32;
+    fn SetClipboardData(uFormat: u32, hMem: *mut c_void) -> *mut c_void;
+    fn LoadCursorW(hInstance: *mut c_void, lpCursorName: *const u16) -> *mut c_void;
+    fn AdjustWindowRect(lpRect: *mut RECT, dwStyle: u32, bMenu: i32) -> i32;
+    fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> i32;
+    fn UpdateWindow(hWnd: HWND) -> i32;
+    fn DestroyWindow(hWnd: HWND) -> i32;
 }
+
 #[link(name = "gdi32")]
 extern "system" {
-    fn CreateFontW(i32, i32, i32, i32, i32, u32, u32, u32, u32, u32, u32, u32, u32, *const u16) -> HGDIOBJ;
-    fn CreateSolidBrush(u32) -> HGDIOBJ;
-    fn SetTextColor(*mut c_void, u32) -> u32;
-    fn SetBkColor(*mut c_void, u32) -> u32;
-    fn DeleteObject(HGDIOBJ) -> i32;
-    fn GetStockObject(i32) -> HGDIOBJ;
+    fn CreateFontW(
+        cHeight: i32,
+        cWidth: i32,
+        cEscapement: i32,
+        cOrientation: i32,
+        cWeight: i32,
+        bItalic: u32,
+        bUnderline: u32,
+        bStrikeOut: u32,
+        iCharSet: u32,
+        iOutPrecision: u32,
+        iClipPrecision: u32,
+        iQuality: u32,
+        iPitchAndFamily: u32,
+        pszFaceName: *const u16,
+    ) -> HGDIOBJ;
+    fn CreateSolidBrush(color: u32) -> HGDIOBJ;
+    fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
+    fn SetBkColor(hdc: *mut c_void, color: u32) -> u32;
+    fn DeleteObject(obj: HGDIOBJ) -> i32;
+    fn GetStockObject(index: i32) -> HGDIOBJ;
 }
+
 #[link(name = "kernel32")]
 extern "system" {
-    fn GetModuleHandleW(*const u16) -> *mut c_void;
-    fn GlobalAlloc(u32, usize) -> *mut c_void;
-    fn GlobalLock(*mut c_void) -> *mut c_void;
-    fn GlobalUnlock(*mut c_void) -> i32;
-    fn CreateActCtxW(*const ACTCTXW) -> *mut c_void;
-    fn ActivateActCtx(*mut c_void, *mut usize) -> i32;
-    fn DeactivateActCtx(u32, usize) -> i32;
-    fn ReleaseActCtx(*mut c_void);
+    fn GetModuleHandleW(lpModuleName: *const u16) -> *mut c_void;
+    fn GlobalAlloc(uFlags: u32, dwBytes: usize) -> *mut c_void;
+    fn GlobalLock(hMem: *mut c_void) -> *mut c_void;
+    fn GlobalUnlock(hMem: *mut c_void) -> i32;
+    fn CreateActCtxW(pActCtx: *const ACTCTXW) -> *mut c_void;
+    fn ActivateActCtx(hActCtx: *mut c_void, lpCookie: *mut usize) -> i32;
+    fn DeactivateActCtx(dwFlags: u32, ulCookie: usize) -> i32;
+    fn ReleaseActCtx(hActCtx: *mut c_void);
 }
+
 #[link(name = "shell32")]
 extern "system" {
-    fn SHBrowseForFolderW(*mut BROWSEINFOW) -> *mut c_void;
-    fn SHGetPathFromIDListW(*const c_void, *mut u16) -> i32;
-    fn ShellExecuteW(HWND, *const u16, *const u16, *const u16, *const u16, i32) -> *mut c_void;
+    fn SHBrowseForFolderW(lpbi: *mut BROWSEINFOW) -> *mut c_void;
+    fn SHGetPathFromIDListW(pidl: *const c_void, pszPath: *mut u16) -> i32;
+    fn ShellExecuteW(
+        hwnd: HWND,
+        lpOperation: *const u16,
+        lpFile: *const u16,
+        lpParameters: *const u16,
+        lpDirectory: *const u16,
+        nShowCmd: i32,
+    ) -> *mut c_void;
 }
+
 #[link(name = "ole32")]
 extern "system" {
-    fn CoTaskMemFree(*mut c_void);
+    fn CoTaskMemFree(pv: *mut c_void);
 }
 
 // Visual styles + Win7/8/8.1/10/11 compatibility, activated at runtime.
