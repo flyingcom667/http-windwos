@@ -39,9 +39,21 @@ jobs:
       - name: Package downloadable EXEs
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $targetDir = $meta.target_directory
+          $binName = ($meta.packages | ForEach-Object { $_.targets } | Where-Object { $_.kind -contains "bin" } | Select-Object -First 1).name
+
+          if (-not $binName) {
+            throw "No binary target found in Cargo.toml"
+          }
+
+          $exe64 = Join-Path $targetDir "x86_64-pc-windows-msvc/release/$binName.exe"
+          $exe32 = Join-Path $targetDir "i686-pc-windows-msvc/release/$binName.exe"
+
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/x86_64-pc-windows-msvc/release/rust-http-server.exe dist/rust-http-server-win64.exe
-          Copy-Item target/i686-pc-windows-msvc/release/rust-http-server.exe dist/rust-http-server-win32.exe
+          Copy-Item $exe64 "dist/rust-http-server-win64.exe"
+          Copy-Item $exe32 "dist/rust-http-server-win32.exe"
           Get-ChildItem dist
 
       - name: Upload EXE artifacts
