@@ -1,0 +1,105 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ "v*" ]
+  pull_request:
+  workflow_dispatch:            # lets you run it manually from the Actions tab
+
+env:
+  # Static CRT => ONE self-contained .exe, no VC++ DLLs needed on Win 7/8
+  RUSTFLAGS: "-C target-feature=+crt-static"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build + test (Windows 7/8/10/11 exes)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Rust 1.78+ dropped Win 7/8/8.1 support. 1.77.2 is the last good toolchain.
+      - name: Install Rust 1.77.2 (Win7/8-compatible)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.77.2
+          targets: x86_64-pc-windows-msvc,i686-pc-windows-msvc
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Unit tests
+        run: cargo test
+
+      - name: Build x64 exe (64-bit Windows 7/8/10/11)
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Build x86 exe (32-bit Windows 7/8/10)
+        run: cargo build --release --target i686-pc-windows-msvc
+
+      - name: Smoke test — real HTTP requests against BOTH exes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force smoke | Out-Null
+          Set-Content -Path smoke/hello.txt -Value 'hello-from-ci'
+          function Test-Exe($exe, $port) {
+            $p = Start-Process -FilePath $exe -ArgumentList '--nogui','--bind','127.0.0.1','--port',"$port",'--dir','smoke' -PassThru
+            try {
+              $base = "http://127.0.0.1:$port"
+              $ok = $false
+              foreach ($i in 1..30) {
+                Start-Sleep -Milliseconds 400
+                try { $r = Invoke-WebRequest -UseBasicParsing "$base/hello.txt"; $ok = $true; break } catch { }
+              }
+              if (-not $ok) { throw "$exe did not start" }
+              if ($r.Content -notmatch 'hello-from-ci') { throw 'wrong file content' }
+              $l = Invoke-WebRequest -UseBasicParsing "$base/"
+              if ($l.Content -notmatch 'hello\.txt') { throw 'directory listing failed' }
+              $h = Invoke-WebRequest -UseBasicParsing "$base/__help"
+              if ($h.Content -notmatch 'CMD') { throw 'CMD guide page failed' }
+              $nf = Invoke-WebRequest -UseBasicParsing -SkipHttpErrorCheck "$base/missing.bin"
+              if ($nf.StatusCode -ne 404) { throw '404 handling failed' }
+              Write-Host "PASS: $exe"
+            } finally { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+          }
+          Test-Exe 'target/x86_64-pc-windows-msvc/release/rusthttp.exe' 8123
+          Test-Exe 'target/i686-pc-windows-msvc/release/rusthttp.exe' 8124
+
+      - name: Collect single-file exes
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/rusthttp.exe dist/rusthttp-windows-x64.exe
+          Copy-Item target/i686-pc-windows-msvc/release/rusthttp.exe  dist/rusthttp-windows-x86.exe
+          Get-ChildItem dist | ForEach-Object { "{0}  {1:N0} bytes" -f $_.Name, $_.Length }
+
+      - name: Upload EXEs (download from the Actions run page)
+        uses: actions/upload-artifact@v4
+        with:
+          name: rusthttp-windows
+          path: dist/*.exe
+          if-no-files-found: error
+
+  release:
+    name: Publish EXEs to GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built EXEs
+        uses: actions/download-artifact@v4
+        with:
+          name: rusthttp-windows
+          path: dist
+
+      - name: Attach EXEs to the release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.exe
+          generate_release_notes: true
