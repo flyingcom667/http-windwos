@@ -5,8 +5,8 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::env;
 use std::ffi::c_void;
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+
+const MAX_UPLOAD_BYTES: u64 = 1024 * 1024 * 1024; // 1 GB max per POST request
 
 // ============================================================================
 // Embedded Simple HTML CMD Guide Page
@@ -101,20 +103,23 @@ margin: 16px 0;
 <pre><code>cd /d D:\my-website</code></pre>
 
 <h2>2. Run with GUI (Default)</h2>
-<pre><code>rust-http-server.exe</code></pre>
+<pre><code>rust-http-server-win64.exe</code></pre>
 
 <h2>3. Run in CMD Only (Like <code>python3 -m http.server</code>)</h2>
 <p>Serve the current folder on port <code>8000</code>:</p>
-<pre><code>rust-http-server.exe --no-gui</code></pre>
+<pre><code>rust-http-server-win64.exe --no-gui</code></pre>
 
-<p>Serve on a custom port (e.g. <code>8080</code>):</p>
-<pre><code>rust-http-server.exe --no-gui 8080</code></pre>
+<p>Serve on a custom port (e.g. <code>8080</code>) with file uploads enabled:</p>
+<pre><code>rust-http-server-win64.exe --no-gui --upload 8080</code></pre>
 
-<p>Bind to a specific IP, port, and directory:</p>
-<pre><code>rust-http-server.exe --no-gui --bind 192.168.1.50 --port 8080 --dir "C:\my-site"</code></pre>
+<p>Bind to a specific IP, port, directory, and enable uploads:</p>
+<pre><code>rust-http-server-win64.exe --no-gui --bind 192.168.1.50 --port 8080 --dir "C:\my-site" --upload</code></pre>
+
+<p>Upload a file from CMD using <code>curl</code> (when <code>--upload</code> is enabled):</p>
+<pre><code>curl -F "file=@photo.jpg" http://192.168.1.50:8080/</code></pre>
 
 <p>Show all CLI options:</p>
-<pre><code>rust-http-server.exe --help</code></pre>
+<pre><code>rust-http-server-win64.exe --help</code></pre>
 
 <h2>4. Useful Windows CMD Networking Commands</h2>
 <p>Check all IPv4 addresses on your PC:</p>
@@ -427,6 +432,7 @@ const WS_VSCROLL: u32 = 0x00200000;
 const WS_TABSTOP: u32 = 0x00010000;
 const WS_EX_CLIENTEDGE: u32 = 0x00000200;
 
+const BS_AUTOCHECKBOX: u32 = 0x00000003;
 const BS_OWNERDRAW: u32 = 0x0000000B;
 const LBS_NOTIFY: u32 = 0x0001;
 const ES_AUTOHSCROLL: u32 = 0x0080;
@@ -448,6 +454,10 @@ const WM_CTLCOLORLISTBOX: u32 = 0x0134;
 const WM_CTLCOLORSTATIC: u32 = 0x0138;
 const WM_APP: u32 = 0x8000;
 const WM_APP_LOG: u32 = WM_APP + 1;
+
+const BM_GETCHECK: u32 = 0x00F0;
+const BM_SETCHECK: u32 = 0x00F1;
+const BST_CHECKED: usize = 1;
 
 const LB_ADDSTRING: u32 = 0x0180;
 const LB_RESETCONTENT: u32 = 0x0184;
@@ -493,13 +503,14 @@ const ID_BTN_REFRESH: usize = 102;
 const ID_EDIT_PORT: usize = 103;
 const ID_EDIT_DIR: usize = 104;
 const ID_BTN_BROWSE: usize = 105;
-const ID_BTN_START_STOP: usize = 106;
-const ID_BTN_OPEN_BROWSER: usize = 107;
-const ID_BTN_COPY_URL: usize = 108;
-const ID_BTN_CMD_GUIDE: usize = 109;
-const ID_BTN_CLEAR_LOG: usize = 110;
-const ID_LABEL_STATUS: usize = 111;
-const ID_EDIT_LOG: usize = 112;
+const ID_CHK_UPLOAD: usize = 106;
+const ID_BTN_START_STOP: usize = 107;
+const ID_BTN_OPEN_BROWSER: usize = 108;
+const ID_BTN_COPY_URL: usize = 109;
+const ID_BTN_CMD_GUIDE: usize = 110;
+const ID_BTN_CLEAR_LOG: usize = 111;
+const ID_LABEL_STATUS: usize = 112;
+const ID_EDIT_LOG: usize = 113;
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -600,7 +611,7 @@ fn get_available_ips() -> Vec<IpOption> {
 }
 
 // ============================================================================
-// HTTP Static File Server (python3 -m http.server style)
+// HTTP Static File & Upload Server
 // ============================================================================
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -634,6 +645,7 @@ struct ServerHandle {
     join_handle: Option<thread::JoinHandle<()>>,
     bind_ip: Ipv4Addr,
     port: u16,
+    allow_upload: bool,
 }
 
 impl ServerHandle {
@@ -676,16 +688,14 @@ fn start_http_server<F>(
     ip: Ipv4Addr,
     port: u16,
     root_dir: PathBuf,
+    allow_upload: bool,
     log_fn: F,
 ) -> Result<ServerHandle, String>
 where
 F: Fn(String) + Send + Sync + 'static,
 {
     if !root_dir.exists() {
-        return Err(format!(
-            "Folder does not exist: {}",
-            root_dir.display()
-        ));
+        return Err(format!("Folder does not exist: {}", root_dir.display()));
     }
     if !root_dir.is_dir() {
         return Err(format!(
@@ -706,10 +716,11 @@ F: Fn(String) + Send + Sync + 'static,
     let root = Arc::new(root_dir);
 
     logger(format!(
-        "Serving HTTP on {} port {} (root: {})",
+        "Serving HTTP on {} port {} (root: {}, uploads: {})",
                    ip,
                    port,
-                   root.display()
+                   root.display(),
+                   if allow_upload { "ENABLED" } else { "disabled" }
     ));
 
     let handle = thread::spawn(move || {
@@ -717,12 +728,12 @@ F: Fn(String) + Send + Sync + 'static,
             match listener.accept() {
                 Ok((stream, peer)) => {
                     let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
                     let root_c = Arc::clone(&root);
                     let logger_c = Arc::clone(&logger);
                     thread::spawn(move || {
-                        handle_client(stream, peer, &root_c, &*logger_c);
+                        handle_client(stream, peer, &root_c, allow_upload, &*logger_c);
                     });
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -744,18 +755,26 @@ F: Fn(String) + Send + Sync + 'static,
        join_handle: Some(handle),
        bind_ip: ip,
        port,
+       allow_upload,
     })
+}
+
+struct RequestHeaders {
+    content_length: Option<u64>,
+    content_type: Option<String>,
+    expect_100_continue: bool,
 }
 
 fn handle_client(
     mut stream: TcpStream,
     peer: SocketAddr,
     root_dir: &Path,
+    allow_upload: bool,
     log_fn: &dyn Fn(String),
 ) {
     let peer_ip = peer.ip();
     let mut reader = match stream.try_clone() {
-        Ok(s) => BufReader::new(s),
+        Ok(s) => BufReader::with_capacity(64 * 1024, s),
         Err(_) => return,
     };
 
@@ -764,14 +783,44 @@ fn handle_client(
         return;
     }
 
-    // Drain headers
+    let mut headers = RequestHeaders {
+        content_length: None,
+        content_type: None,
+        expect_100_continue: false,
+    };
+    let mut invalid_content_length = false;
+
     let mut line = String::new();
-    for _ in 0..64 {
+    for _ in 0..128 {
         line.clear();
         match reader.read_line(&mut line) {
             Ok(0) | Err(_) => break,
             Ok(_) if line == "\r\n" || line == "\n" => break,
-            Ok(_) => {}
+            Ok(_) => {
+                let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                if let Some((name, val)) = trimmed.split_once(':') {
+                    let name_l = name.trim().to_ascii_lowercase();
+                    let val_t = val.trim();
+                    match name_l.as_str() {
+                        "content-length" => {
+                            if let Ok(len) = val_t.parse::<u64>() {
+                                headers.content_length = Some(len);
+                            } else {
+                                invalid_content_length = true;
+                            }
+                        }
+                        "content-type" => {
+                            headers.content_type = Some(val_t.to_string());
+                        }
+                        "expect" => {
+                            if val_t.eq_ignore_ascii_case("100-continue") {
+                                headers.expect_100_continue = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
     }
 
@@ -785,19 +834,54 @@ fn handle_client(
 
     let method = parts[0];
     let raw_target = parts[1];
+    let raw_path = raw_target.split('?').next().unwrap_or("/");
+
+    if method == "POST" {
+        if !allow_upload {
+            let _ = send_error_response(
+                &mut stream,
+                403,
+                "Forbidden",
+                "File uploads are disabled. Enable 'Allow File Uploads' in GUI or pass --upload in CLI.",
+            );
+            log_fn(format!("{} \"{}\" 403 (uploads disabled)", peer_ip, req_trimmed));
+            return;
+        }
+        if invalid_content_length {
+            let _ = send_error_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "Invalid Content-Length header.",
+            );
+            log_fn(format!("{} \"{}\" 400 (bad Content-Length)", peer_ip, req_trimmed));
+            return;
+        }
+        handle_upload_request(
+            &mut stream,
+            &mut reader,
+            peer_ip,
+            req_trimmed,
+            raw_path,
+            root_dir,
+            &headers,
+            log_fn,
+        );
+        return;
+    }
+
     if method != "GET" && method != "HEAD" {
         let _ = send_error_response(
             &mut stream,
             405,
             "Method Not Allowed",
-            "Only GET and HEAD methods are supported.",
+            "Only GET, HEAD, and POST (when uploads enabled) methods are supported.",
         );
         log_fn(format!("{} \"{}\" 405", peer_ip, req_trimmed));
         return;
     }
     let head_only = method == "HEAD";
 
-    let raw_path = raw_target.split('?').next().unwrap_or("/");
     if raw_path == "/__cmd_guide" {
         let bytes = CMD_GUIDE_HTML.as_bytes();
         let _ = send_bytes_response(
@@ -854,7 +938,7 @@ fn handle_client(
             return;
         }
 
-        match build_directory_listing(&full_path, &decoded_path) {
+        match build_directory_listing(&full_path, &decoded_path, allow_upload) {
             Ok(html) => {
                 let _ = send_bytes_response(
                     &mut stream,
@@ -884,6 +968,598 @@ fn handle_client(
         log_fn(format!("{} \"{}\" 404", peer_ip, req_trimmed));
     }
 }
+
+// ============================================================================
+// Streaming Multipart File Upload Handler
+// ============================================================================
+
+#[derive(Debug)]
+struct UploadedFileInfo {
+    saved_name: String,
+    size: u64,
+}
+
+#[derive(Debug)]
+struct UploadError {
+    status: u16,
+    reason: &'static str,
+    message: String,
+}
+
+impl UploadError {
+    fn bad_request(msg: impl Into<String>) -> Self {
+        Self {
+            status: 400,
+            reason: "Bad Request",
+            message: msg.into(),
+        }
+    }
+
+    fn io_error(msg: impl Into<String>, err: &std::io::Error) -> Self {
+        let raw = err.raw_os_error();
+        // ERROR_DISK_FULL (112) or ERROR_HANDLE_DISK_FULL (39)
+        let (status, reason) = if raw == Some(112) || raw == Some(39) {
+            (507, "Insufficient Storage")
+        } else if err.kind() == std::io::ErrorKind::PermissionDenied {
+            (403, "Forbidden")
+        } else {
+            (500, "Internal Server Error")
+        };
+        Self {
+            status,
+            reason,
+            message: format!("{}: {}", msg.into(), err),
+        }
+    }
+}
+
+fn handle_upload_request(
+    stream: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    peer_ip: IpAddr,
+    req_trimmed: &str,
+    raw_path: &str,
+    root_dir: &Path,
+    headers: &RequestHeaders,
+    log_fn: &dyn Fn(String),
+) {
+    let decoded_path = percent_decode(raw_path);
+    let safe_rel = match sanitize_rel_path(&decoded_path) {
+        Some(p) => p,
+        None => {
+            let _ = send_error_response(stream, 403, "Forbidden", "Invalid or unsafe upload path.");
+            log_fn(format!("{} \"{}\" 403 (unsafe upload path)", peer_ip, req_trimmed));
+            return;
+        }
+    };
+
+    let target_dir = root_dir.join(&safe_rel);
+    if !target_dir.exists() {
+        let _ = send_error_response(stream, 404, "Not Found", "Target upload folder does not exist.");
+        log_fn(format!("{} \"{}\" 404 (upload folder missing)", peer_ip, req_trimmed));
+        return;
+    }
+    if !target_dir.is_dir() {
+        let _ = send_error_response(
+            stream,
+            400,
+            "Bad Request",
+            "Upload target must be a directory.",
+        );
+        log_fn(format!("{} \"{}\" 400 (upload target not dir)", peer_ip, req_trimmed));
+        return;
+    }
+
+    let content_length = match headers.content_length {
+        Some(0) => {
+            let _ = send_error_response(stream, 400, "Bad Request", "Empty upload body.");
+            log_fn(format!("{} \"{}\" 400 (empty body)", peer_ip, req_trimmed));
+            return;
+        }
+        Some(n) if n > MAX_UPLOAD_BYTES => {
+            let _ = send_error_response(
+                stream,
+                413,
+                "Payload Too Large",
+                &format!(
+                    "Upload size ({}) exceeds maximum allowed limit ({}).",
+                         format_size(n),
+                             format_size(MAX_UPLOAD_BYTES)
+                ),
+            );
+            log_fn(format!("{} \"{}\" 413 (too large)", peer_ip, req_trimmed));
+            return;
+        }
+        Some(n) => n,
+        None => {
+            let _ = send_error_response(
+                stream,
+                411,
+                "Length Required",
+                "Content-Length header is required for file uploads.",
+            );
+            log_fn(format!("{} \"{}\" 411 (missing Content-Length)", peer_ip, req_trimmed));
+            return;
+        }
+    };
+
+    let boundary = match headers
+    .content_type
+    .as_deref()
+    .and_then(extract_multipart_boundary)
+    {
+        Some(b) => b,
+        None => {
+            let _ = send_error_response(
+                stream,
+                400,
+                "Bad Request",
+                "Content-Type must be 'multipart/form-data; boundary=...'.",
+            );
+            log_fn(format!("{} \"{}\" 400 (invalid Content-Type)", peer_ip, req_trimmed));
+            return;
+        }
+    };
+
+    if headers.expect_100_continue {
+        if stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() {
+            return;
+        }
+        let _ = stream.flush();
+    }
+
+    let mut limited = reader.by_ref().take(content_length);
+    match stream_multipart_upload(&mut limited, &boundary, &target_dir) {
+        Ok(files) => {
+            let summary: Vec<String> = files
+            .iter()
+            .map(|f| format!("{} ({})", f.saved_name, format_size(f.size)))
+            .collect();
+            log_fn(format!(
+                "{} \"{}\" 200 Uploaded: {}",
+                peer_ip,
+                req_trimmed,
+                summary.join(", ")
+            ));
+
+            let back_href = if raw_path.ends_with('/') {
+                raw_path.to_string()
+            } else {
+                format!("{}/", raw_path)
+            };
+            let html = build_upload_success_html(&decoded_path, &back_href, &files);
+            let _ = send_bytes_response(
+                stream,
+                200,
+                "OK",
+                "text/html; charset=utf-8",
+                html.as_bytes(),
+                                        false,
+            );
+        }
+        Err(err) => {
+            log_fn(format!(
+                "{} \"{}\" {} Upload error: {}",
+                peer_ip, req_trimmed, err.status, err.message
+            ));
+            let _ = send_error_response(stream, err.status, err.reason, &err.message);
+        }
+    }
+}
+
+fn extract_multipart_boundary(content_type: &str) -> Option<String> {
+    let mut parts = content_type.split(';');
+    let media = parts.next()?.trim();
+    if !media.eq_ignore_ascii_case("multipart/form-data") {
+        return None;
+    }
+    for param in parts {
+        let param = param.trim();
+        if param.len() >= 9 && param[..9].eq_ignore_ascii_case("boundary=") {
+            let mut val = param[9..].trim();
+            if val.starts_with('"') && val.ends_with('"') && val.len() >= 2 {
+                val = &val[1..val.len() - 1];
+            }
+            if !val.is_empty() && val.len() <= 200 {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn stream_multipart_upload<R: Read>(
+    reader: &mut R,
+    boundary: &str,
+    target_dir: &Path,
+) -> Result<Vec<UploadedFileInfo>, UploadError> {
+    let first_marker = format!("--{}", boundary).into_bytes();
+    let part_marker = format!("\r\n--{}", boundary).into_bytes();
+    let part_marker_lf = format!("\n--{}", boundary).into_bytes();
+
+    let mut buf: Vec<u8> = Vec::with_capacity(128 * 1024);
+    let mut chunk = [0u8; 64 * 1024];
+    let mut eof = false;
+
+    let read_more = |r: &mut R, b: &mut Vec<u8>, eof_flag: &mut bool| -> Result<usize, UploadError> {
+        if *eof_flag {
+            return Ok(0);
+        }
+        match r.read(&mut chunk) {
+            Ok(0) => {
+                *eof_flag = true;
+                Ok(0)
+            }
+            Ok(n) => {
+                b.extend_from_slice(&chunk[..n]);
+                Ok(n)
+            }
+            Err(e) => Err(UploadError::bad_request(format!(
+                "Network read failed during upload: {}",
+                e
+            ))),
+        }
+    };
+
+    // Locate initial "--<boundary>"
+    loop {
+        if let Some(pos) = find_bytes(&buf, &first_marker) {
+            buf.drain(..pos + first_marker.len());
+            break;
+        }
+        if buf.len() > 64 * 1024 {
+            return Err(UploadError::bad_request(
+                "Malformed multipart stream: opening boundary not found.",
+            ));
+        }
+        if read_more(reader, &mut buf, &mut eof)? == 0 {
+            return Err(UploadError::bad_request(
+                "Incomplete multipart upload: missing opening boundary.",
+            ));
+        }
+    }
+
+    let mut uploaded: Vec<UploadedFileInfo> = Vec::new();
+    let mut created_paths: Vec<PathBuf> = Vec::new();
+
+    let cleanup_on_err = |paths: &[PathBuf], current_tmp: Option<&Path>| {
+        if let Some(p) = current_tmp {
+            let _ = fs::remove_file(p);
+        }
+        for p in paths {
+            let _ = fs::remove_file(p);
+        }
+    };
+
+    loop {
+        // After boundary comes either "--" (end) or "\r\n" / "\n" (next part)
+        while buf.len() < 2 && !eof {
+            read_more(reader, &mut buf, &mut eof)?;
+        }
+        if buf.starts_with(b"--") {
+            break;
+        }
+        if buf.starts_with(b"\r\n") {
+            buf.drain(..2);
+        } else if buf.starts_with(b"\n") {
+            buf.drain(..1);
+        } else {
+            cleanup_on_err(&created_paths, None);
+            return Err(UploadError::bad_request(
+                "Malformed multipart stream after boundary.",
+            ));
+        }
+
+        // Read part headers up to "\r\n\r\n" or "\n\n"
+        let (header_end, sep_len) = loop {
+            if let Some(p) = find_bytes(&buf, b"\r\n\r\n") {
+                break (p, 4usize);
+            }
+            if let Some(p) = find_bytes(&buf, b"\n\n") {
+                break (p, 2usize);
+            }
+            if buf.len() > 16 * 1024 {
+                cleanup_on_err(&created_paths, None);
+                return Err(UploadError::bad_request("Multipart part headers too large."));
+            }
+            if read_more(reader, &mut buf, &mut eof)? == 0 {
+                cleanup_on_err(&created_paths, None);
+                return Err(UploadError::bad_request(
+                    "Incomplete multipart upload while reading headers.",
+                ));
+            }
+        };
+
+        let header_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        buf.drain(..header_end + sep_len);
+
+        let raw_filename = extract_content_disposition_filename(&header_str);
+
+        enum PartTarget {
+            Discard,
+            File {
+                writer: BufWriter<File>,
+                final_path: PathBuf,
+                saved_name: String,
+                written: u64,
+            },
+        }
+
+        let mut target = match raw_filename {
+            Some(ref name) if !name.is_empty() => {
+                let clean = match sanitize_upload_filename(name) {
+                    Some(c) => c,
+                    None => {
+                        cleanup_on_err(&created_paths, None);
+                        return Err(UploadError::bad_request(format!(
+                            "Invalid or unsafe filename: '{}'",
+                            name
+                        )));
+                    }
+                };
+                match open_unique_upload_file(target_dir, &clean) {
+                    Ok((file, final_path, saved_name)) => {
+                        created_paths.push(final_path.clone());
+                        PartTarget::File {
+                            writer: BufWriter::with_capacity(64 * 1024, file),
+                            final_path,
+                            saved_name,
+                            written: 0,
+                        }
+                    }
+                    Err(e) => {
+                        cleanup_on_err(&created_paths, None);
+                        return Err(UploadError::io_error(
+                            format!("Could not create file '{}'", clean),
+                                &e,
+                        ));
+                    }
+                }
+            }
+            _ => PartTarget::Discard,
+        };
+
+        let keep_tail = part_marker.len() + 2;
+
+        loop {
+            let found = find_bytes(&buf, &part_marker)
+            .map(|p| (p, part_marker.len()))
+            .or_else(|| find_bytes(&buf, &part_marker_lf).map(|p| (p, part_marker_lf.len())));
+
+            if let Some((pos, mlen)) = found {
+                if let PartTarget::File {
+                    ref mut writer,
+                    ref final_path,
+                    ref saved_name,
+                    ref mut written,
+                } = target
+                {
+                    if pos > 0 {
+                        if let Err(e) = writer.write_all(&buf[..pos]) {
+                            drop(target);
+                            cleanup_on_err(&created_paths, None);
+                            return Err(UploadError::io_error("Failed writing uploaded file", &e));
+                        }
+                        *written += pos as u64;
+                    }
+                    if let Err(e) = writer.flush() {
+                        let p = final_path.clone();
+                        drop(target);
+                        cleanup_on_err(&created_paths, Some(&p));
+                        return Err(UploadError::io_error("Failed flushing uploaded file", &e));
+                    }
+                    uploaded.push(UploadedFileInfo {
+                        saved_name: saved_name.clone(),
+                                  size: *written,
+                    });
+                }
+                buf.drain(..pos + mlen);
+                break;
+            }
+
+            if buf.len() > keep_tail {
+                let flush_len = buf.len() - keep_tail;
+                if let PartTarget::File {
+                    ref mut writer,
+                    ref mut written,
+                    ..
+                } = target
+                {
+                    if let Err(e) = writer.write_all(&buf[..flush_len]) {
+                        drop(target);
+                        cleanup_on_err(&created_paths, None);
+                        return Err(UploadError::io_error("Failed writing uploaded file", &e));
+                    }
+                    *written += flush_len as u64;
+                }
+                buf.drain(..flush_len);
+            }
+
+            if read_more(reader, &mut buf, &mut eof)? == 0 {
+                drop(target);
+                cleanup_on_err(&created_paths, None);
+                return Err(UploadError::bad_request(
+                    "Incomplete upload: client disconnected before closing boundary.",
+                ));
+            }
+        }
+    }
+
+    if uploaded.is_empty() {
+        return Err(UploadError::bad_request(
+            "No file was selected or included in the upload request.",
+        ));
+    }
+
+    Ok(uploaded)
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn extract_content_disposition_filename(headers: &str) -> Option<String> {
+    for line in headers.lines() {
+        let trimmed = line.trim();
+        if let Some((name, val)) = trimmed.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-disposition") {
+                for param in val.split(';') {
+                    let p = param.trim();
+                    if p.len() >= 9 && p[..9].eq_ignore_ascii_case("filename=") {
+                        let mut v = p[9..].trim();
+                        if v.starts_with('"') && v.ends_with('"') && v.len() >= 2 {
+                            v = &v[1..v.len() - 1];
+                        }
+                        return Some(v.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn sanitize_upload_filename(raw: &str) -> Option<String> {
+    // Strip any directory components sent by older browsers (both '/' and '\')
+    let base = raw.rsplit(&['/', '\\'][..]).next()?.trim();
+    if base.is_empty() || base == "." || base == ".." {
+        return None;
+    }
+
+    let mut clean = String::with_capacity(base.len());
+    for ch in base.chars() {
+        if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+            clean.push('_');
+        } else {
+            clean.push(ch);
+        }
+    }
+
+    let trimmed = clean.trim_end_matches(&['.', ' '][..]).to_string();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return None;
+    }
+
+    // Avoid Windows reserved device names (CON, PRN, AUX, NUL, COM1..9, LPT1..9)
+    let stem = trimmed
+    .split('.')
+    .next()
+    .unwrap_or("")
+    .to_ascii_uppercase();
+    let is_reserved = matches!(
+        stem.as_str(),
+                               "CON"
+                               | "PRN"
+                               | "AUX"
+                               | "NUL"
+                               | "COM1"
+                               | "COM2"
+                               | "COM3"
+                               | "COM4"
+                               | "COM5"
+                               | "COM6"
+                               | "COM7"
+                               | "COM8"
+                               | "COM9"
+                               | "LPT1"
+                               | "LPT2"
+                               | "LPT3"
+                               | "LPT4"
+                               | "LPT5"
+                               | "LPT6"
+                               | "LPT7"
+                               | "LPT8"
+                               | "LPT9"
+    );
+    if is_reserved {
+        Some(format!("_{}", trimmed))
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn open_unique_upload_file(
+    dir: &Path,
+    filename: &str,
+) -> std::io::Result<(File, PathBuf, String)> {
+    let path = Path::new(filename);
+    let stem = path
+    .file_stem()
+    .and_then(|s| s.to_str())
+    .unwrap_or(filename);
+    let ext = path.extension().and_then(|e| e.to_str());
+
+    for idx in 0u32..1000 {
+        let candidate_name = if idx == 0 {
+            filename.to_string()
+        } else if let Some(ext_str) = ext {
+            format!("{} ({}).{}", stem, idx, ext_str)
+        } else {
+            format!("{} ({})", stem, idx)
+        };
+        let candidate_path = dir.join(&candidate_name);
+        match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&candidate_path)
+        {
+            Ok(f) => return Ok((f, candidate_path, candidate_name)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "Too many files with the same name",
+    ))
+}
+
+fn build_upload_success_html(
+    url_path: &str,
+    back_href: &str,
+    files: &[UploadedFileInfo],
+) -> String {
+    let mut items = String::new();
+    for f in files {
+        items.push_str(&format!(
+            "<li><strong>{}</strong> &mdash; {}</li>\n",
+            html_escape(&f.saved_name),
+                                format_size(f.size)
+        ));
+    }
+    let display_dir = if url_path.is_empty() { "/" } else { url_path };
+
+    format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<title>Upload Complete</title>\
+<style>\
+body{{font-family:\"Segoe UI\",Arial,sans-serif;background:#f1f5f9;color:#0f172a;margin:0;padding:24px;}}\
+.card{{max-width:640px;margin:0 auto;background:#fff;border:1px solid #cbd5e1;border-radius:10px;padding:24px;}}\
+h1{{margin-top:0;color:#166534;font-size:1.35rem;}}\
+.btn{{display:inline-block;margin-top:16px;background:#4f46e5;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none;font-weight:600;}}\
+.btn:hover{{background:#4338ca;}}\
+</style></head><body><div class=\"card\">\
+<h1>Upload Successful ({0} file{1})</h1>\
+<p>Saved to folder: <code>{2}</code></p>\
+<ul>{3}</ul>\
+<a class=\"btn\" href=\"{4}\">Back to Directory</a>\
+</div></body></html>",
+files.len(),
+            if files.len() == 1 { "" } else { "s" },
+                html_escape(display_dir),
+            items,
+            html_escape(back_href)
+    )
+}
+
+// ============================================================================
+// Static File Serving & Directory Listing
+// ============================================================================
 
 fn serve_file(stream: &mut TcpStream, path: &Path, head_only: bool) -> u16 {
     let file = match File::open(path) {
@@ -959,7 +1635,8 @@ fn send_error_response(
     let body = format!(
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>{0} {1}</title>\
 <style>body{{font-family:Segoe UI,Arial,sans-serif;background:#f8fafc;color:#0f172a;padding:40px;}}\
-.box{{max-width:560px;margin:0 auto;background:#fff;border:1px solid #cbd5e1;border-radius:8px;padding:24px;}}</style>\
+.box{{max-width:560px;margin:0 auto;background:#fff;border:1px solid #cbd5e1;border-radius:8px;padding:24px;}}\
+h1{{color:#b91c1c;margin-top:0;}}</style>\
 </head><body><div class=\"box\"><h1>{0} {1}</h1><p>{2}</p></div></body></html>",
 code,
 html_escape(reason),
@@ -975,7 +1652,11 @@ html_escape(reason),
     )
 }
 
-fn build_directory_listing(dir: &Path, url_path: &str) -> std::io::Result<String> {
+fn build_directory_listing(
+    dir: &Path,
+    url_path: &str,
+    allow_upload: bool,
+) -> std::io::Result<String> {
     let mut dirs: Vec<(String, u64)> = Vec::new();
     let mut files: Vec<(String, u64)> = Vec::new();
 
@@ -1026,6 +1707,18 @@ fn build_directory_listing(dir: &Path, url_path: &str) -> std::io::Result<String
         ));
     }
 
+    let upload_box = if allow_upload {
+        "<form class=\"upload-box\" method=\"POST\" enctype=\"multipart/form-data\">\
+<strong>Upload Files to this Folder:</strong>\
+<div class=\"upload-row\">\
+<input type=\"file\" name=\"file\" multiple required />\
+<button type=\"submit\">Upload</button>\
+</div>\
+</form>"
+    } else {
+        ""
+    };
+
     Ok(format!(
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
@@ -1038,11 +1731,17 @@ h1{{margin:0;font-size:1.25rem;}} a{{color:#2563eb;text-decoration:none;}} a:hov
 table{{width:100%;border-collapse:collapse;}} th,td{{text-align:left;padding:8px 10px;border-bottom:1px solid #e2e8f0;}}\
 th{{color:#475569;font-size:0.85rem;text-transform:uppercase;}} td:last-child{{width:120px;color:#64748b;}}\
 .guide{{background:#eff6ff;border:1px solid #bfdbfe;padding:6px 12px;border-radius:6px;font-size:0.9rem;}}\
+.upload-box{{background:#f8fafc;border:1px dashed #94a3b8;border-radius:8px;padding:12px 16px;margin-bottom:16px;}}\
+.upload-row{{display:flex;align-items:center;gap:10px;margin-top:8px;flex-wrap:wrap;}}\
+.upload-box button{{background:#4f46e5;color:#fff;border:none;border-radius:6px;padding:7px 16px;font-weight:600;cursor:pointer;}}\
+.upload-box button:hover{{background:#4338ca;}}\
 </style></head><body><div class=\"card\">\
 <div class=\"top\"><h1>Index of {0}</h1><a class=\"guide\" href=\"/__cmd_guide\">CMD Command Guide</a></div>\
-<table><thead><tr><th>Name</th><th>Size</th></tr></thead><tbody>{1}</tbody></table>\
+{1}\
+<table><thead><tr><th>Name</th><th>Size</th></tr></thead><tbody>{2}</tbody></table>\
 </div></body></html>",
 html_escape(display_path),
+               upload_box,
                rows
     ))
 }
@@ -1177,6 +1876,7 @@ struct CliOptions {
     bind: Ipv4Addr,
     port: u16,
     dir: PathBuf,
+    allow_upload: bool,
 }
 
 fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
@@ -1185,6 +1885,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
     let mut bind = Ipv4Addr::new(0, 0, 0, 0);
     let mut port: u16 = 8000;
     let mut dir = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut allow_upload = false;
     let mut positional_port_set = false;
 
     let mut i = 1;
@@ -1196,6 +1897,9 @@ fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
             }
             "--no-gui" | "--cli" => {
                 no_gui = true;
+            }
+            "-u" | "--upload" => {
+                allow_upload = true;
             }
             "-b" | "--bind" => {
                 i += 1;
@@ -1239,6 +1943,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
        bind,
        port,
        dir,
+       allow_upload,
     })
 }
 
@@ -1301,22 +2006,33 @@ fn run_cli_mode(opts: CliOptions) {
         cli_print("Usage:");
         cli_print("  rust-http-server.exe                        Launch GUI");
         cli_print("  rust-http-server.exe --no-gui [PORT]        Start HTTP server in CMD");
-        cli_print("  rust-http-server.exe --no-gui -b IP -p PORT -d DIR");
+        cli_print("  rust-http-server.exe --no-gui -b IP -p PORT -d DIR --upload");
         cli_print("");
         cli_print("Options:");
         cli_print("  -b, --bind <IP>         IPv4 address to bind (default: 0.0.0.0)");
         cli_print("  -p, --port <PORT>       Port 1..65535 (default: 8000)");
         cli_print("  -d, --dir <FOLDER>      Folder to serve (default: current directory)");
+        cli_print("  -u, --upload            Allow HTTP file uploads (browser form & POST)");
         cli_print("      --no-gui            Run headless in CMD");
         cli_print("  -h, --help              Show this help message");
         return;
     }
 
     let (tx, rx) = mpsc::channel::<()>();
-    match start_http_server(opts.bind, opts.port, opts.dir, |line| cli_print(&line)) {
+    match start_http_server(
+        opts.bind,
+        opts.port,
+        opts.dir,
+        opts.allow_upload,
+        |line| cli_print(&line),
+    ) {
         Ok(server) => {
             cli_print(&format!("Open in browser: {}", server.browser_url()));
             cli_print(&format!("CMD Guide HTML:  {}__cmd_guide", server.browser_url()));
+            cli_print(&format!(
+                "File Uploads:    {}",
+                if server.allow_upload { "ENABLED" } else { "disabled" }
+            ));
             cli_print("Press Ctrl+C or close window to stop.");
             let _ = rx.recv();
             drop(tx);
@@ -1402,6 +2118,7 @@ struct Controls {
     edit_port: HWND,
     edit_dir: HWND,
     btn_browse: HWND,
+    chk_upload: HWND,
     btn_start_stop: HWND,
     btn_open_browser: HWND,
     btn_copy_url: HWND,
@@ -1419,6 +2136,7 @@ struct AppState {
     status_kind: StatusKind,
     status_text: String,
     log_queue: Arc<Mutex<SharedLog>>,
+    initial_upload_checked: bool,
 }
 
 thread_local! {
@@ -1496,6 +2214,7 @@ unsafe fn sync_running_buttons(ctl: Controls, running: bool) {
         EnableWindow(ctl.edit_port, 0);
         EnableWindow(ctl.edit_dir, 0);
         EnableWindow(ctl.btn_browse, 0);
+        EnableWindow(ctl.chk_upload, 0);
     } else {
         set_hwnd_text(ctl.btn_start_stop, "Start Server");
         EnableWindow(ctl.btn_open_browser, 0);
@@ -1505,12 +2224,14 @@ unsafe fn sync_running_buttons(ctl: Controls, running: bool) {
         EnableWindow(ctl.edit_port, 1);
         EnableWindow(ctl.edit_dir, 1);
         EnableWindow(ctl.btn_browse, 1);
+        EnableWindow(ctl.chk_upload, 1);
     }
     InvalidateRect(ctl.btn_start_stop, null(), 1);
     InvalidateRect(ctl.btn_open_browser, null(), 1);
     InvalidateRect(ctl.btn_copy_url, null(), 1);
     InvalidateRect(ctl.btn_refresh, null(), 1);
     InvalidateRect(ctl.btn_browse, null(), 1);
+    InvalidateRect(ctl.chk_upload, null(), 1);
 }
 
 unsafe fn append_log_line(edit_log: HWND, line: &str) {
@@ -1666,12 +2387,14 @@ unsafe fn handle_start_stop(ctl: Controls) {
         return;
     }
 
+    let allow_upload = SendMessageW(ctl.chk_upload, BM_GETCHECK, 0, 0) as usize == BST_CHECKED;
+
     let log_queue = APP_STATE.with(|cell| {
         cell.borrow().as_ref().map(|st| Arc::clone(&st.log_queue)).unwrap()
     });
     let hwnd_target = ctl.hwnd_main as usize;
 
-    let res = start_http_server(ip, port, PathBuf::from(&dir_str), move |line| {
+    let res = start_http_server(ip, port, PathBuf::from(&dir_str), allow_upload, move |line| {
         if let Ok(mut q) = log_queue.lock() {
             q.push(line);
         }
@@ -1681,10 +2404,11 @@ unsafe fn handle_start_stop(ctl: Controls) {
     match res {
         Ok(srv) => {
             let url = srv.browser_url();
+            let upload_note = if allow_upload { "  [Uploads ON]" } else { "" };
             let status_msg = if ip.is_unspecified() {
-                format!("Running on ALL IPs (port {})  -  Open {}", port, url)
+                format!("Running on ALL IPs (port {})  -  Open {}{}", port, url, upload_note)
             } else {
-                format!("Running at {}", url)
+                format!("Running at {}{}", url, upload_note)
             };
             APP_STATE.with(|cell| {
                 if let Some(st) = cell.borrow_mut().as_mut() {
@@ -1781,7 +2505,7 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_CREATE => {
             let hinst = GetModuleHandleW(null());
-            let (f_bold, f_norm, f_mono, ips) = APP_STATE.with(|cell| {
+            let (f_bold, f_norm, f_mono, ips, init_upload) = APP_STATE.with(|cell| {
                 let borrow = cell.borrow();
                 let st = borrow.as_ref().unwrap();
                 (
@@ -1789,6 +2513,7 @@ unsafe extern "system" fn wnd_proc(
                  st.palette.font_normal,
                  st.palette.font_mono,
                  st.ips.clone(),
+                 st.initial_upload_checked,
                 )
             });
 
@@ -1797,7 +2522,7 @@ unsafe extern "system" fn wnd_proc(
             .to_string_lossy()
             .to_string();
 
-            // Card 1: Network & Folder Settings
+            // Card 1: Network, Folder & Upload Settings
             create_ctl(
                 "STATIC",
                 "Select IP Address to Run:",
@@ -1913,6 +2638,24 @@ unsafe extern "system" fn wnd_proc(
                 f_norm,
             );
 
+            let chk_upload = create_ctl(
+                "BUTTON",
+                "Allow File Uploads (HTTP POST into selected folder, max 1 GB)",
+                                        BS_AUTOCHECKBOX | WS_TABSTOP,
+                                        0,
+                                        30,
+                                        258,
+                                        640,
+                                        24,
+                                        hwnd,
+                                        ID_CHK_UPLOAD,
+                                        hinst,
+                                        f_bold,
+            );
+            if init_upload {
+                SendMessageW(chk_upload, BM_SETCHECK, BST_CHECKED, 0);
+            }
+
             // Action Buttons
             let btn_start_stop = create_ctl(
                 "BUTTON",
@@ -1920,7 +2663,7 @@ unsafe extern "system" fn wnd_proc(
                 BS_OWNERDRAW | WS_TABSTOP,
                 0,
                 16,
-                280,
+                310,
                 148,
                 36,
                 hwnd,
@@ -1934,7 +2677,7 @@ unsafe extern "system" fn wnd_proc(
                 BS_OWNERDRAW | WS_TABSTOP,
                 0,
                 176,
-                280,
+                310,
                 136,
                 36,
                 hwnd,
@@ -1948,7 +2691,7 @@ unsafe extern "system" fn wnd_proc(
                 BS_OWNERDRAW | WS_TABSTOP,
                 0,
                 324,
-                280,
+                310,
                 114,
                 36,
                 hwnd,
@@ -1962,7 +2705,7 @@ unsafe extern "system" fn wnd_proc(
                                            BS_OWNERDRAW | WS_TABSTOP,
                                            0,
                                            528,
-                                           280,
+                                           310,
                                            160,
                                            36,
                                            hwnd,
@@ -1978,7 +2721,7 @@ unsafe extern "system" fn wnd_proc(
                 SS_CENTERIMAGE | WS_BORDER,
                 0,
                 16,
-                328,
+                358,
                 672,
                 32,
                 hwnd,
@@ -1994,7 +2737,7 @@ unsafe extern "system" fn wnd_proc(
                 0,
                 0,
                 30,
-                382,
+                414,
                 260,
                 20,
                 hwnd,
@@ -2008,7 +2751,7 @@ unsafe extern "system" fn wnd_proc(
                 BS_OWNERDRAW | WS_TABSTOP,
                 0,
                 586,
-                378,
+                410,
                 88,
                 24,
                 hwnd,
@@ -2022,9 +2765,9 @@ unsafe extern "system" fn wnd_proc(
                 ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER,
                 WS_EX_CLIENTEDGE,
                 30,
-                408,
+                440,
                 644,
-                148,
+                146,
                 hwnd,
                 ID_EDIT_LOG,
                 hinst,
@@ -2038,6 +2781,7 @@ unsafe extern "system" fn wnd_proc(
                 edit_port,
                 edit_dir,
                 btn_browse,
+                chk_upload,
                 btn_start_stop,
                 btn_open_browser,
                 btn_copy_url,
@@ -2055,7 +2799,7 @@ unsafe extern "system" fn wnd_proc(
             sync_running_buttons(controls, false);
             append_log_line(
                 edit_log,
-                "Ready. Tip: Click 'CMD Guide (HTML)' for command-line instructions.",
+                "Ready. Tip: Check 'Allow File Uploads' to receive files from browsers or curl.",
             );
             0
         }
@@ -2082,7 +2826,7 @@ unsafe extern "system" fn wnd_proc(
                 left: 0,
                 top: 0,
                 right: 704,
-                bottom: 580,
+                bottom: 612,
             };
             FillRect(hdc, &full, bg_canvas);
 
@@ -2109,7 +2853,7 @@ unsafe extern "system" fn wnd_proc(
 
             SelectObject(hdc, f_sub as *mut c_void);
             SetTextColor(hdc, rgb(148, 163, 184));
-            let sub_w = to_wide("Fast static file server for Windows 7 / 8 / 10 / 11  (python3 -m http.server style)");
+            let sub_w = to_wide("Fast static file & upload server for Windows 7 / 8 / 10 / 11");
             let mut src = RECT {
                 left: 20,
                 top: 38,
@@ -2124,7 +2868,7 @@ unsafe extern "system" fn wnd_proc(
                 left: 16,
                 top: 76,
                 right: 688,
-                bottom: 264,
+                bottom: 294,
             };
             FillRect(hdc, &card1, bg_card);
             FrameRect(hdc, &card1, border_card);
@@ -2132,9 +2876,9 @@ unsafe extern "system" fn wnd_proc(
             // Card 2
             let card2 = RECT {
                 left: 16,
-                top: 370,
+                top: 402,
                 right: 688,
-                bottom: 568,
+                bottom: 598,
             };
             FillRect(hdc, &card2, bg_card);
             FrameRect(hdc, &card2, border_card);
@@ -2260,6 +3004,16 @@ unsafe extern "system" fn wnd_proc(
                             set_hwnd_text(ctl.edit_dir, &path);
                         }
                     }
+                    ID_CHK_UPLOAD => {
+                        let checked =
+                        SendMessageW(ctl.chk_upload, BM_GETCHECK, 0, 0) as usize == BST_CHECKED;
+                        let msg = if checked {
+                            "File uploads ENABLED - Click Start Server to allow uploads."
+                        } else {
+                            "File uploads disabled (read-only mode)."
+                        };
+                        update_status_ui(ctl, StatusKind::Idle, msg);
+                    }
                     ID_BTN_START_STOP => {
                         handle_start_stop(ctl);
                     }
@@ -2313,7 +3067,10 @@ unsafe extern "system" fn wnd_proc(
                 let label = APP_STATE.with(|cell| {
                     cell.borrow().as_ref().and_then(|st| {
                         if sel_idx >= 0 && (sel_idx as usize) < st.ips.len() {
-                            Some(format!("Selected IP: {} - Click Start Server.", st.ips[sel_idx as usize].ip))
+                            Some(format!(
+                                "Selected IP: {} - Click Start Server.",
+                                st.ips[sel_idx as usize].ip
+                            ))
                         } else {
                             None
                         }
@@ -2351,7 +3108,7 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-fn run_gui_mode() {
+fn run_gui_mode(initial_upload_checked: bool) {
     unsafe {
         let _ = CoInitializeEx(null_mut(), 0x2); // COINIT_APARTMENTTHREADED
         let icc = INITCOMMONCONTROLSEX {
@@ -2371,6 +3128,7 @@ fn run_gui_mode() {
                 status_kind: StatusKind::Idle,
                 status_text: "Ready".to_string(),
                                       log_queue: Arc::new(Mutex::new(SharedLog::new())),
+                                      initial_upload_checked,
             });
         });
 
@@ -2405,7 +3163,7 @@ fn run_gui_mode() {
             left: 0,
             top: 0,
             right: 704,
-            bottom: 580,
+            bottom: 612,
         };
         AdjustWindowRectEx(&mut rect, style, 0, 0);
         let win_w = rect.right - rect.left;
@@ -2461,8 +3219,8 @@ fn main() {
             Ok(opts) if opts.no_gui || opts.help => {
                 run_cli_mode(opts);
             }
-            Ok(_) => {
-                run_gui_mode();
+            Ok(opts) => {
+                run_gui_mode(opts.allow_upload);
             }
             Err(err) => {
                 attach_cli_console();
@@ -2472,13 +3230,32 @@ fn main() {
             }
         }
     } else {
-        run_gui_mode();
+        run_gui_mode(false);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+
+    struct ChunkedReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        step: usize,
+    }
+
+    impl<'a> Read for ChunkedReader<'a> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let n = out.len().min(self.step).min(self.data.len() - self.pos);
+            out[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
 
     #[test]
     fn test_sanitize_rel_path_blocks_traversal() {
@@ -2506,6 +3283,7 @@ mod tests {
         let args = vec![
             "app.exe".to_string(),
             "--no-gui".to_string(),
+            "--upload".to_string(),
             "--bind".to_string(),
             "127.0.0.1".to_string(),
             "--port".to_string(),
@@ -2513,7 +3291,77 @@ mod tests {
         ];
         let opts = parse_cli_args(&args).unwrap();
         assert!(opts.no_gui);
+        assert!(opts.allow_upload);
         assert_eq!(opts.bind, Ipv4Addr::new(127, 0, 0, 1));
         assert_eq!(opts.port, 9000);
+    }
+
+    #[test]
+    fn test_extract_boundary_and_sanitize_filename() {
+        assert_eq!(
+            extract_multipart_boundary("multipart/form-data; boundary=----WebKitForm123"),
+                   Some("----WebKitForm123".to_string())
+        );
+        assert_eq!(
+            extract_multipart_boundary("multipart/form-data; boundary=\"abc-123\""),
+                   Some("abc-123".to_string())
+        );
+        assert!(extract_multipart_boundary("application/json").is_none());
+
+        assert_eq!(
+            sanitize_upload_filename("C:\\Users\\Bob\\report:final?.txt"),
+                   Some("report_final_.txt".to_string())
+        );
+        assert_eq!(sanitize_upload_filename("CON.txt"), Some("_CON.txt".to_string()));
+        assert!(sanitize_upload_filename("..").is_none());
+    }
+
+    #[test]
+    fn test_streaming_multipart_upload_and_collision() {
+        let dir = env::temp_dir().join("rust_http_upload_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let body = concat!(
+            "------B123\r\n",
+            "Content-Disposition: form-data; name=\"file\"; filename=\"hello.txt\"\r\n",
+            "Content-Type: text/plain\r\n",
+            "\r\n",
+            "Hello World!\r\nLine 2\r\n",
+            "------B123\r\n",
+            "Content-Disposition: form-data; name=\"file\"; filename=\"hello.txt\"\r\n",
+            "Content-Type: text/plain\r\n",
+            "\r\n",
+            "Second Copy\r\n",
+            "------B123--\r\n"
+        );
+
+        // Read 5 bytes at a time to stress-test boundary splitting across chunks
+        let mut reader = ChunkedReader {
+            data: body.as_bytes(),
+            pos: 0,
+            step: 5,
+        };
+        let saved = stream_multipart_upload(&mut reader, "----B123", &dir).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].saved_name, "hello.txt");
+        assert_eq!(saved[1].saved_name, "hello (1).txt");
+        assert_eq!(
+            fs::read_to_string(dir.join("hello.txt")).unwrap(),
+                   "Hello World!\r\nLine 2"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("hello (1).txt")).unwrap(),
+                   "Second Copy"
+        );
+
+        // Truncated stream should fail and clean up partial files
+        let truncated = b"------B123\r\nContent-Disposition: form-data; name=\"file\"; filename=\"bad.bin\"\r\n\r\npartial";
+        let mut bad_reader = Cursor::new(&truncated[..]);
+        let err = stream_multipart_upload(&mut bad_reader, "----B123", &dir).unwrap_err();
+        assert_eq!(err.status, 400);
+        assert!(!dir.join("bad.bin").exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
